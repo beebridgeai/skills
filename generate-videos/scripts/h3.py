@@ -6,11 +6,13 @@ from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,7 +30,7 @@ IMAGE_TYPES = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp",
                ".heic": "heic", ".heif": "heif"}
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 FIELDS = {"id", "title", "prompt", "take", "duration", "ratio", "resolution",
-          "generate_audio", "first_frame", "last_frame", "reference_images"}
+          "generate_audio", "first_frame", "last_frame", "reference_images", "continue_from"}
 
 
 def require(condition, message):
@@ -56,7 +58,7 @@ def read_prompts(source):
     text = source.read_text(encoding="utf-8-sig")
     if source.suffix.lower() != ".md":
         require(text.strip(), "提示词为空")
-        return [("01", source.stem, text.rstrip("\n"))]
+        return [("01", source.stem, text.rstrip("\n"), None)]
     headings = list(re.finditer(r"^##[ \t]+(\d+)[ \t]*[｜|][ \t]*(.+)$", text, re.M))
     require(headings, "分镜 Markdown 使用「## 01｜标题」和一个 text 代码块；单段提示词可直接保存成 .txt")
     parts = []
@@ -64,13 +66,19 @@ def read_prompts(source):
         end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
         section = text[match.end():end].strip()
         lines = section.splitlines()
+        parent = None
+        if lines and lines[0].startswith("接帧自"):
+            link = re.fullmatch(r"接帧自[ \t]+([0-9]+)", lines[0].strip())
+            require(link, f"镜头 {match[1]} 的接帧行请写成「接帧自 04」")
+            parent = f"{int(link[1]):02d}"
+            lines = "\n".join(lines[1:]).lstrip().splitlines()
         require(len(lines) >= 3 and lines[0].rstrip() in ("~~~text", "~~~", "```text", "```")
                 and lines[-1].strip() == lines[0][:3]
                 and not any(line.strip().startswith(lines[0][:3]) for line in lines[1:-1]),
                 f"镜头 {match[1]} 需要一个完整的提示词代码块")
         prompt = "\n".join(lines[1:-1])
         require(prompt.strip(), f"镜头 {match[1]} 提示词为空")
-        parts.append((f"{int(match[1]):02d}", match[2].strip(), prompt))
+        parts.append((f"{int(match[1]):02d}", match[2].strip(), prompt, parent))
     return parts
 
 
@@ -85,11 +93,15 @@ def write_manifest(run, shots):
 
 
 def prepare(args):
-    shots = [make_shot(number, title, prompt, args)
-             for number, title, prompt in read_prompts(args.source)]
-    require(len({s["id"] for s in shots}) == len(shots) and all(int(s["id"]) > 0 for s in shots),
-            "镜号须是唯一的正整数")
-    write_manifest(args.run, shots)
+    shots = {}
+    for number, title, prompt, parent in read_prompts(args.source):
+        require(int(number) > 0 and number not in shots, "镜号须是唯一的正整数")
+        shot = make_shot(number, title, prompt, args)
+        if parent is not None:
+            require(parent in shots, f"{number} 的接帧来源 {parent} 须出现在本镜之前")
+            shot["continue_from"] = parent
+        shots[number] = shot
+    write_manifest(args.run, list(shots.values()))
     print(f"{len(shots)} 个镜头  {args.run / 'shots.json'}")
 
 
@@ -106,6 +118,13 @@ def selected_shots(run, selector):
         shot["id"] = f"{number:02d}"
         take = shot.get("take", 1)
         require(type(take) is int and take > 0, f"镜头 {number} 的 take 须是正整数")
+        if "continue_from" in shot:
+            parent = str(shot["continue_from"])
+            require(re.fullmatch(r"[0-9]+", parent) and int(parent) in known,
+                    f"{clip_name(shot)} 的 continue_from 须填清单中排在本镜之前的镜号")
+            require("first_frame" not in shot and not shot.get("reference_images"),
+                    f"{clip_name(shot)} 将从 {parent} 取首帧，请移除 first_frame 和 reference_images")
+            shot["continue_from"] = clip_name(known[int(parent)])
         known[number] = shot
     if selector is None:
         return list(known.values())
@@ -143,7 +162,20 @@ def image_url(value, run):
     return f"data:image/{kind};base64,{data}"
 
 
-def request_body(shot, run):
+def last_frame_url(clip):
+    require(shutil.which("ffmpeg"), "从上游原片取末帧需要 FFmpeg")
+    with tempfile.TemporaryDirectory() as folder:
+        frame = Path(folder) / "last.png"
+        # Seek near the end when possible; an unusually long audio tail can contain no video frames.
+        for seek in (["-sseof", "-1"], []):
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", *seek, "-i", str(clip),
+                            "-map", "0:v:0", "-vsync", "0", "-update", "1", str(frame)], check=True)
+            if frame.is_file() and frame.stat().st_size:
+                break
+        return image_url(frame.name, frame.parent)
+
+
+def request_body(shot, run, *, inherited_frame=None, awaiting_frame=False):
     text = shot.get("prompt")
     require(isinstance(text, str) and text.strip(), "缺少提示词")
     require(len(text) <= 7000, "单镜头提示词最多 7000 个字符")
@@ -155,17 +187,22 @@ def request_body(shot, run):
     refs = shot.get("reference_images", [])
     frames = [(role, shot[role]) for role in ("first_frame", "last_frame") if role in shot]
     require(isinstance(refs, list) and len(refs) <= 9, "reference_images 须是最多 9 张图的数组")
-    require(not (frames and refs), "首尾帧和角色参考图必须分开使用")
-    require(frames or refs or ratio != "adaptive", "纯文本生成需指定具体画幅")
+    follows_clip = inherited_frame is not None or awaiting_frame
+    require(not (follows_clip and "first_frame" in shot), "接帧镜头的首帧已由上游提供")
+    require(not ((frames or follows_clip) and refs), "首尾帧和角色参考图必须分开使用")
+    require(frames or refs or follows_clip or ratio != "adaptive", "纯文本生成需指定具体画幅")
     content = [{"type": "text", "text": text}]
     media_bytes = 0
+    if inherited_frame is not None:
+        content.append({"type": "image_url", "role": "first_frame", "image_url": {"url": inherited_frame}})
+        media_bytes = len(inherited_frame)
     for role, image in frames + [("reference_image", item) for item in refs]:
         url = image_url(image, run)
         media_bytes += len(url)
         require(media_bytes <= 64 * 1024**2, "图片使请求超过 64 MiB，可改用 HTTPS 图片链接")
         content.append({"type": "image_url", "role": role, "image_url": {"url": url}})
     payload = dict(model=MODEL, content=content, duration=duration, resolution=size,
-                   ratio="adaptive" if frames else ratio, generate_audio=sound)
+                   ratio="adaptive" if frames or follows_clip else ratio, generate_audio=sound)
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     require(len(body) <= 64 * 1024**2, "请求体超过 64 MiB，可改用 HTTPS 图片链接")
     return body
@@ -397,7 +434,39 @@ def collect(db, run, shots, wait, recovered_id):
     return 1 if failed else (2 if shots else 0)
 
 
-def join(run, shots, output):
+def edge_level(path, stream, *, end):
+    _, duration, has_audio = stream
+    if not has_audio:
+        return None
+    window = min(0.35, duration)
+    start = duration - window if end else 0
+    pcm = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.9f}",
+                                   "-i", str(path), "-t", f"{window:.9f}", "-map", "0:a:0",
+                                   "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
+    energy = sum(sample * sample for (sample,) in struct.iter_unpack("<f", pcm))
+    # join pads an audio track shorter than the video with silence.
+    return 10 * math.log10(energy / max(1, round(16000 * window))) if energy else -math.inf
+
+
+def report_audio_cuts(paths, streams):
+    def level_text(level):
+        if level is None:
+            return "无音轨"
+        return f"{level:.1f} dBFS" if math.isfinite(level) else "静音"
+
+    elapsed = 0.0
+    for i in range(1, len(paths)):
+        elapsed += streams[i - 1][1]
+        before = edge_level(paths[i - 1], streams[i - 1], end=True)
+        after = edge_level(paths[i], streams[i], end=False)
+        delta = ""
+        if all(level is not None and math.isfinite(level) for level in (before, after)):
+            delta = f"，变化 {after - before:+.1f} dB"
+        print(f"{elapsed:.3f}s  {paths[i - 1].stem} → {paths[i].stem}  "
+              f"RMS {level_text(before)} → {level_text(after)}{delta}", flush=True)
+
+
+def join(run, shots, output, *, check_audio=False):
     clips = run / "clips"
     require(output.suffix.lower() == ".mp4" and clips.resolve() not in output.resolve().parents,
             "成片输出须是 clips 目录外的 MP4")
@@ -406,6 +475,8 @@ def join(run, shots, output):
         require(path.is_file(), f"缺少原片 {path.name}")
     require(shutil.which("ffmpeg") and shutil.which("ffprobe"), "拼片需要 FFmpeg 和 ffprobe")
     streams = [probe_clip(path) for path in paths]
+    if check_audio:
+        report_audio_cuts(paths, streams)
     width, height = (streams[0][0][k] // 2 * 2 for k in ("width", "height"))
     sound = any(has_audio for _, _, has_audio in streams)
     filters, labels = [], []
@@ -438,11 +509,46 @@ def job_database(run):
         yield db
 
 
-def preview(shot, body):
+def preview(shot, body, note=""):
     payload = json.loads(body)
     roles = [item.get("role", "text") for item in payload["content"]]
+    if note:
+        roles.append(note)
     print(clip_name(shot), f"{payload['duration']}s", payload["ratio"], payload["resolution"],
           "有声" if payload["generate_audio"] else "静音", ", ".join(roles))
+
+
+def submit_shots(run, shots, dry_run):
+    # Validate the entire selection before charging, keeping only one media payload in memory.
+    ready = []
+    waiting = False
+    with tempfile.TemporaryDirectory() as folder:
+        for shot in shots:
+            source = shot.get("continue_from")
+            frame = None
+            note = ""
+            if source:
+                clip = run / "clips" / (source + ".mp4")
+                note = f"接 {source} 的实际末帧"
+                if not clip.is_file():
+                    # Validate all known inputs, including a user-supplied last frame.
+                    body = request_body(shot, run, awaiting_frame=True)
+                    preview(shot, body, f"等待 {source} 原片作为 first_frame，下载后可提交")
+                    waiting = True
+                    continue
+                frame = last_frame_url(clip)
+            body = request_body(shot, run, inherited_frame=frame)
+            if dry_run:
+                preview(shot, body, note or "独立提交")
+            else:
+                payload = Path(folder) / (clip_name(shot) + ".json")
+                payload.write_bytes(body)
+                ready.append((shot, payload))
+        if ready:
+            with job_database(run) as db:
+                for shot, payload in ready:
+                    submit(db, shot, payload.read_bytes())
+    return 2 if waiting and not dry_run else 0
 
 
 def cli_image(value):
@@ -501,6 +607,7 @@ def main():
     poll.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="等待预算，默认查询一次")
     poll.add_argument("--task-id", help="将已核实的蜂桥任务 ID 关联到单个缺回执的镜头")
     merge.add_argument("--output", type=Path, help="默认 RUN/episode.mp4")
+    merge.add_argument("--check-audio", action="store_true", help="拼片时列出各切点前后 350 毫秒的音频电平")
     args = cli.parse_args()
     run = args.run.resolve()
     if args.command in ("generate", "collect"):
@@ -512,7 +619,7 @@ def main():
         return 0
     shots = selected_shots(run, args.shots)
     if args.command == "join":
-        join(run, shots, args.output or run / "episode.mp4")
+        join(run, shots, args.output or run / "episode.mp4", check_audio=args.check_audio)
         return 0
     if args.command == "collect":
         require((run / "jobs.sqlite3").is_file(), "该工作目录还没有任务记录")
@@ -520,18 +627,7 @@ def main():
             require(len(shots) == 1 and ID.fullmatch(args.task_id), "--task-id 需要一个有效 ID 和单个镜头")
         with job_database(run) as db:
             return collect(db, run, shots, args.wait, args.task_id)
-    # Validate the full selection before charging for any shot in a batch.
-    if args.dry_run or len(shots) > 1:
-        for shot in shots:
-            body = request_body(shot, run)
-            if args.dry_run:
-                preview(shot, body)
-        if args.dry_run:
-            return 0
-    with job_database(run) as db:
-        for shot in shots:
-            submit(db, shot, request_body(shot, run))
-    return 0
+    return submit_shots(run, shots, args.dry_run)
 
 
 if __name__ == "__main__":

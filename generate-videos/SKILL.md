@@ -1,6 +1,6 @@
 ---
 name: generate-videos
-description: 使用蜂桥 AI（BeeBridge）的 MiniMax-H3 从文字、参考图或首尾帧生成有声或静音 MP4。适用于蜂桥 H3 单镜头生成、短剧分镜编写、指定镜号重做、续查下载和拼片。
+description: 使用蜂桥 AI（BeeBridge）的 MiniMax-H3 从文字、参考图或首尾帧生成有声或静音 MP4。支持短剧分镜、跨镜头接帧、指定镜号重做、续查下载和原声拼片。
 ---
 
 # 用蜂桥 MiniMax-H3 生成视频
@@ -49,15 +49,24 @@ python3 "$h3" collect "$run" --shots 01 --task-id 'task_已核实的任务号' -
 
 ## 按分镜生成和剪辑
 
-`prepare` 接受单段 UTF-8 TXT 或分镜 Markdown。Markdown 每镜用 `## 01｜标题` 开头，下一段为一个 `text` 围栏代码块。生成的 `shots.json` 按清单顺序剪辑。工作目录还保存 `jobs.sqlite3` 和 `clips/`，续做时使用原目录。
+`prepare` 接受单段 UTF-8 TXT 或分镜 Markdown。Markdown 每镜用 `## 01｜标题` 开头，提示词放在 `text` 围栏代码块。标题与代码块之间可单独写一行 `接帧自 04`，导入时会保存为 `"continue_from": "04"`。生成的 `shots.json` 按清单顺序剪辑。工作目录还保存 `jobs.sqlite3` 和 `clips/`，续做时使用原目录。
+
+提交多镜前，逐个决定动作在哪里切。需要接同一只手、同一张纸或同一运动时，在下游镜头条目填 `continue_from`，值为清单中排在前面的镜号。脚本从该镜头当前 `take` 的原片提取最后一帧，作为下游请求的 `first_frame`。查看上游末尾后，用实际画面写下一拍的动作。若要从稍早一帧起拍，可手选该帧并显式填写 `first_frame`。换景或反应镜头可独立提交，用定妆图绑定角色，用视线、动作方向或环境声接过切点。[提示词与示例](references/short-drama.md#镜头间的接法)
 
 ```sh
 episode="$PWD/videos/episode-01"
 python3 "$h3" prepare "$PWD/分镜.md" "$episode" --duration 8 --ratio 9:16
+# 例如在 shots.json 的 02 条目加上 "continue_from": "01"
 python3 "$h3" submit "$episode" --shots 01-02 --dry-run
-python3 "$h3" submit "$episode" --shots 01-02
-python3 "$h3" collect "$episode" --shots 01-02 --wait 60
+python3 "$h3" submit "$episode" --shots 01
+python3 "$h3" collect "$episode" --shots 01 --wait 60
+# 01 下载成功后，02 的预检应显示 first_frame 和 01 的版本。
+python3 "$h3" submit "$episode" --shots 02 --dry-run
+python3 "$h3" submit "$episode" --shots 02
+python3 "$h3" collect "$episode" --shots 02 --wait 60
 ```
+
+预检会列出每个依赖的镜号、版本和就绪状态。`continue_from` 与手填的 `first_frame`、定妆 `reference_images` 互斥，可搭配指定的 `last_frame`。混合提交时，脚本会提交所选的就绪镜头，报告等待中的镜头并返回 2。先 `collect` 已经提交的镜号，原片到齐再 `submit` 余下镜号。接帧取图需要 FFmpeg。
 
 `prepare` 的分镜默认值为 15 秒、9:16、768P、有声。可在清单中逐镜编辑 `duration`、`ratio`、`resolution`、`generate_audio`，以及 `first_frame`、`last_frame` 或 `reference_images` 数组。清单中的相对素材路径以清单目录为准。用户指定镜号时，提交、下载和拼接都使用同一选择，支持 `01-03,08`。省略 `--shots` 会处理全清单。
 
@@ -66,7 +75,9 @@ python3 "$h3" collect "$episode" --shots 01-02 --wait 60
 用户要求拼接时，等所选镜头下载完毕，再用 `join` 生成成片。
 
 ```sh
-python3 "$h3" join "$episode" --shots 01-02 --output "$episode/成片.mp4"
+python3 "$h3" join "$episode" --shots 01-02 --check-audio --output "$episode/成片.mp4"
 ```
 
 拼片需要 FFmpeg 和 ffprobe。输出采用首段尺寸、等比缩放、24 fps 和 H.264。有声镜头沿用原声，混剪时给静音镜头补静音，全程静音则仅输出视频轨。
+
+`--check-audio` 列出所选原片每个切点前后各 350 毫秒的 RMS 电平。按时间回听明显落差，区分戏剧性停顿与厅堂底声突然消失。后者可让同场的环境声或上一镜的拟音余响跨过切点，保留原对白的字头、字尾及口型。该选项只做测量。

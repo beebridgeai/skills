@@ -63,3 +63,5 @@ python3 "$h3" collect "$run" --wait 60
 ```
 
 多个镜头可以先写分镜，再按镜号生成、下载或重做。需要拼接时，安装 FFmpeg 和 ffprobe 后用 `join` 按清单顺序输出整片。[可导入的分镜示例](references/short-drama.md) · [分镜生成和剪辑命令](SKILL.md#按分镜生成和剪辑)
+
+同一动作跨镜时，可在下一镜的 `shots.json` 条目填 `"continue_from": "04"`。`submit --dry-run` 会标出正在等待的原片，04 下载完成后再运行即可用它的实际末帧起拍。`join --check-audio` 会列出各切点两侧的音量，便于找到需要回听的位置。
