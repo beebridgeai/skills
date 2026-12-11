@@ -1,0 +1,65 @@
+# generate-videos · 蜂桥 AI 视频生成
+
+用蜂桥 AI 的 MiniMax-H3 把一段文字或一张照片生成带声音的 MP4。可以在 Codex 里描述想拍的画面，也可以直接运行 Python 脚本。单镜头默认 5 秒、横屏 16:9、768P。
+
+## 获取蜂桥 API Key
+
+已有能调用 `MiniMax-H3` 的蜂桥 Key，可以直接配置环境变量。首次使用按下面三步创建。
+
+1. 登录蜂桥，进入控制台的 **API Key 管理**。新用户可以先注册账号。[打开 API Key 管理](https://beeaicloud.com/c-keys) · [注册蜂桥账号](https://beeaicloud.com/a-register)
+2. 点击 **创建 API Key**，名称可填 `generate-videos`。要使用蜂桥本地算力，在 **计费分组** 选择 `minimax-local`。如果勾选了 **限制允许模型**，把 `MiniMax-H3` 加入允许列表。各分组的可用模型和价格见[蜂桥模型广场](https://beeaicloud.com/pricing?q=MiniMax-H3)。
+3. 点击 **创建密钥**，创建成功后点 **查看密钥**，按页面提示完成验证，再点 **复制当前密钥**。脚本需要复制出来的完整 Key。
+
+在 macOS 或 Linux 的 Bash / Zsh 终端执行第一行，粘贴 Key 并按回车，再执行第二行。输入时字符会隐藏，密钥不会出现在命令历史里。
+
+```sh
+read -rs BEEBRIDGE_API_KEY
+export BEEBRIDGE_API_KEY
+```
+
+`BEEBRIDGE_API_KEY` 对当前终端及其启动的程序生效。使用 Codex CLI 时，从这个终端启动 `codex`。直接运行脚本时，也使用这个终端。
+
+## 在 Codex 里生成
+
+把本目录的 [SKILL.md](SKILL.md) 路径交给 Codex 即可使用。要在多个项目里通过 `$generate-videos` 调用，可以按[集合首页的步骤安装](../README.md#在-codex-中使用)，再打开新会话。
+
+> 用 $generate-videos 生成一段 5 秒横屏有声视频。雨刚停，镜头贴近路面的积水。一辆黄色电车从左边转进街角，车灯倒影掠过水面，响两声车铃。把 MP4 保存到当前项目。
+
+图生视频时，把照片附到对话里，并说明照片的用途。例如「用这张照片作首帧，让车门缓缓关上，保留街道环境声」。如果只想借用照片中的人物或产品外观，可以说「把这张图作为参考图」。
+
+## 在终端生成
+
+需要 Python 3.9 或更高版本。进入本 README 所在的 `generate-videos/` 目录，先用 `--dry-run` 离线检查参数。这一步无需 API Key，也不产生费用。
+
+```sh
+h3="$PWD/scripts/h3.py"
+run="$HOME/beebridge-videos/tram"
+prompt='固定低机位拍雨后的街角。先响一声车铃，半拍后黄色电车从左侧转入，车灯倒映在积水里。'
+python3 "$h3" generate "$run" --prompt "$prompt" --dry-run
+```
+
+确认参数后，在同一终端运行下面的命令。脚本会提交任务、等待生成，然后把成片保存到 `$run/clips/01-v1.mp4`。实际生成按 Key 所选分组计费。
+
+```sh
+python3 "$h3" generate "$run" --prompt "$prompt"
+```
+
+要从照片起镜，把下面的图片路径换成自己的文件，并为新短片选一个工作目录。首尾帧模式的画幅跟随输入图。
+
+```sh
+python3 "$h3" generate "$HOME/beebridge-videos/tram-photo" \
+  --first-frame "$HOME/Pictures/tram.jpg" --duration 4 \
+  --prompt '电车沿轨道缓慢驶离，车铃响两声，镜头留在站台上。'
+```
+
+用 `--duration` 指定 4–15 整数秒，`--resolution` 可选 `768P` 或 `2K`，`--silent` 生成静音片。纯文字生成竖屏可加 `--ratio 9:16`。
+
+## 续查与拼片
+
+如果终端中断或任务仍在排队，用原工作目录继续查询。下面的命令最多轮询 60 秒，完成后下载同一任务的 MP4。
+
+```sh
+python3 "$h3" collect "$run" --wait 60
+```
+
+多个镜头可以先写分镜，再按镜号生成、下载或重做。需要拼接时，安装 FFmpeg 和 ffprobe 后用 `join` 按清单顺序输出整片。[可导入的分镜示例](references/short-drama.md) · [分镜生成和剪辑命令](SKILL.md#按分镜生成和剪辑)
