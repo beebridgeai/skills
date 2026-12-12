@@ -1,23 +1,50 @@
 ---
 name: generate-videos
-description: 使用蜂桥 AI（BeeBridge）的 MiniMax-H3 从文字、参考图或首尾帧生成有声或静音 MP4。支持短剧分镜、跨镜头接帧、指定镜号重做、续查下载和原声拼片。
+description: 为蜂桥 AI（BeeBridge）的 MiniMax-H3 编写带时间轴的视频提示词和短剧分镜，从文字、参考图或首尾帧生成有声或静音 MP4。支持跨镜头接帧、指定镜号重做、续查下载和原声拼片。
 ---
 
 # 用蜂桥 MiniMax-H3 生成视频
 
 用户要提示词或分镜时，交付可直接使用的文本。用户要成片时，运行随附脚本，跟进到 MP4 下载成功，交付可打开的文件路径。沿用已定稿的提示词、对白和镜号。多角色对白、镜头衔接和可导入的剧本格式见[短剧分镜写法](references/short-drama.md)。
 
+## 编写视频提示词
+
+从创意、剧本或图片起草时，每个生成段写一份完整提示词。把方括号换成本段的具体画面和声音。生成时将成稿原样传给 `generate --prompt`，或放进分镜 Markdown 对应镜号的 `text` 代码块。
+
+```text
+制作一个 [时长] 秒的 [视频类型] 视频，画幅 [画幅]。
+
+主体：[主要角色、物体或生物。写出能辨认它的特征，如服装、轮廓、材质和比例。有参考图时说明哪张图对应哪个主体。]
+场景：[地点、时间、光从哪里来，以及现场的氛围。]
+
+时间轴：
+0:00-0:03 - [起始构图，主体的第一个动作，摄影机从哪里拍。]
+0:03-0:07 - [动作如何继续，与谁或什么互动，摄影机怎样跟随。]
+0:07-0:12 - [转折、揭示或表情变化，哪个景别能看清它。]
+0:12-0:15 - [动作如何收住，最后一帧留住什么。]
+
+摄影机：[选择适合动作的机位、景别和运镜，例如固定低机位，或从双人中景推到手部特写。]
+声音：[有对白或旁白时写明说话人、原句和时段。按需写配乐节奏、环境声或某个动作落下时的音效。]
+风格：[指定视觉风格与质感，例如写实街拍、90 年代情景喜剧、高级 3D 动画或电影感科幻。]
+硬性约束：保持主体身份、服装、比例和风格一致，人物和物体不变形。动作自然，互动时接触与受力真实。除非特别指定，不添加文字、字幕或用户界面。切镜时不重复构图。
+```
+
+四段时间码是 15 秒的示例。按实际动作分拍，从本段 `0:00` 连续写到命令的 `--duration` 或清单中该镜的 `duration`。短片可以只拍一个动作的起落。固定机位或一镜到底时，用画内动作推进。
+
+画幅和声音要与生成参数一致。给了首帧或尾帧时，画幅写「跟随输入图」，让开场或最后一帧接上指定画面。用户要静音时，声音栏写「全程静音」，并使用 `--silent` 或在清单设置 `"generate_audio": false`。
+
 ## 生成一个镜头
 
 用 Python 3.9+ 运行本目录的 `scripts/h3.py`，仅依赖标准库。在线调用从调用者环境读取 `BEEBRIDGE_API_KEY`，使用有权调用 `MiniMax-H3` 的蜂桥 Key。若缺少 Key，请用户在运行环境中设置。API 域名为 `https://api.beeaicloud.com`。蜂桥本地算力分组名为 `minimax-local`。[蜂桥接入说明](https://beeaicloud.com/blog/posts/minimax-h3-local-video/)
 
-将 `h3` 换成本 SKILL.md 旁脚本的绝对路径，在用户项目中为这段视频选一个工作目录。
+将 `skill` 换成本 SKILL.md 所在目录的绝对路径，在用户项目中为这段视频选一个工作目录。下面的命令使用随附的[5 秒电车提示词](references/tram-5s.txt)。
 
 ```sh
-h3="/path/to/generate-videos/scripts/h3.py"
+skill="/path/to/generate-videos"
+h3="$skill/scripts/h3.py"
 run="$PWD/videos/tram"
 python3 "$h3" generate "$run" \
-  --prompt '固定低机位拍雨后的街角。先响一声车铃，半拍后黄色电车从左侧转入，车灯倒映在积水里。' \
+  --prompt "$(cat "$skill/references/tram-5s.txt")" \
   --duration 5 --ratio 16:9 --resolution 768P
 ```
 
@@ -55,7 +82,7 @@ python3 "$h3" collect "$run" --shots 01 --task-id 'task_已核实的任务号' -
 
 ```sh
 episode="$PWD/videos/episode-01"
-python3 "$h3" prepare "$PWD/分镜.md" "$episode" --duration 8 --ratio 9:16
+python3 "$h3" prepare "$PWD/分镜.md" "$episode" --duration 15 --ratio 9:16
 # 例如在 shots.json 的 02 条目加上 "continue_from": "01"
 python3 "$h3" submit "$episode" --shots 01-02 --dry-run
 python3 "$h3" submit "$episode" --shots 01
