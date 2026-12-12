@@ -25,16 +25,18 @@ export BEEBRIDGE_API_KEY
 
 > 用 $generate-videos 生成一段 5 秒横屏有声视频。雨刚停，镜头贴近路面的积水。一辆黄色电车从左边转进街角，车灯倒影掠过水面，响两声车铃。把 MP4 保存到当前项目。
 
+如果想先看这段视频怎么拍，可以把最后一句换成「只给我提示词」。Codex 会按实际秒数写明每一拍的动作、机位和声音。[提示词模板](SKILL.md#编写视频提示词)
+
 图生视频时，把照片附到对话里，并说明照片的用途。例如「用这张照片作首帧，让车门缓缓关上，保留街道环境声」。如果只想借用照片中的人物或产品外观，可以说「把这张图作为参考图」。
 
 ## 在终端生成
 
-需要 Python 3.9 或更高版本。进入本 README 所在的 `generate-videos/` 目录，先用 `--dry-run` 离线检查参数。这一步无需 API Key，也不产生费用。
+需要 Python 3.9 或更高版本。进入本 README 所在的 `generate-videos/` 目录，先用 `--dry-run` 离线检查参数。这一步无需 API Key，也不产生费用。命令读取一份可直接使用的[5 秒电车提示词](references/tram-5s.txt)。
 
 ```sh
 h3="$PWD/scripts/h3.py"
 run="$HOME/beebridge-videos/tram"
-prompt='固定低机位拍雨后的街角。先响一声车铃，半拍后黄色电车从左侧转入，车灯倒映在积水里。'
+prompt="$(cat references/tram-5s.txt)"
 python3 "$h3" generate "$run" --prompt "$prompt" --dry-run
 ```
 
@@ -49,7 +51,16 @@ python3 "$h3" generate "$run" --prompt "$prompt"
 ```sh
 python3 "$h3" generate "$HOME/beebridge-videos/tram-photo" \
   --first-frame "$HOME/Pictures/tram.jpg" --duration 4 \
-  --prompt '电车沿轨道缓慢驶离，车铃响两声，镜头留在站台上。'
+  --prompt '制作一个 4 秒的电车离站短片，画幅跟随首帧。
+主体：照片里的电车，沿用车身涂装、轮廓和比例。
+场景：沿用首帧中的站台、轨道和光线。
+时间轴：
+0:00-0:02 - 从照片的构图起拍，车轮开始转动，电车缓缓起步。
+0:02-0:04 - 机位留在站台，车身沿轨道驶远，末帧露出刚刚被车身遮住的轨面。
+摄影机：固定机位，一镜到底。
+声音：起步时响两声车铃，随后车轮声渐远。
+风格：延续照片的色调和质感。
+硬性约束：车体不变形，车轮贴轨，不添加文字、字幕或界面。'
 ```
 
 用 `--duration` 指定 4–15 整数秒，`--resolution` 可选 `768P` 或 `2K`，`--silent` 生成静音片。纯文字生成竖屏可加 `--ratio 9:16`。
