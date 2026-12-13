@@ -1,0 +1,4 @@
+interface:
+  display_name: "蜂桥 AI 账号助手"
+  short_description: "用蜂桥 PAT 查询余额、请求日志和 Token 费用，管理账号的 API Key"
+  default_prompt: "用 $beebridge-account 查一下蜂桥余额和今天的 Token 用量及费用。"
