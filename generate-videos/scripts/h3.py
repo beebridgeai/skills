@@ -100,6 +100,14 @@ def prepare(args):
         if parent is not None:
             require(parent in shots, f"{number} 的接帧来源 {parent} 须出现在本镜之前")
             shot["continue_from"] = parent
+        elif args.use_storyboards:
+            frames = [path for path in (args.run / "storyboards").glob(f"{number}.*")
+                      if path.stem == number and path.suffix.lower() in IMAGE_TYPES and path.is_file()]
+            require(len(frames) == 1,
+                    f"镜头 {number} 需要一张按镜号命名的分镜图（如 storyboards/{number}.png），找到 {len(frames)} 张")
+            frame = frames[0]
+            require(frame.stat().st_size > 0, f"镜头 {number} 的分镜图为空：{frame.name}")
+            shot["first_frame"] = frame.relative_to(args.run).as_posix()
         shots[number] = shot
     write_manifest(args.run, list(shots.values()))
     print(f"{len(shots)} 个镜头  {args.run / 'shots.json'}")
@@ -591,6 +599,8 @@ def main():
     plan = commands.add_parser("prepare", help="将单段 TXT 或分镜 Markdown 转成 shots.json")
     plan.add_argument("source", type=Path)
     plan.add_argument("run", type=Path)
+    plan.add_argument("--use-storyboards", action="store_true",
+                      help="用 RUN/storyboards 下按镜号命名的分镜图作为独立镜头的首帧（如 01.png）")
     for command, seconds, ratio in ((quick, 5, "16:9"), (plan, 15, "9:16")):
         command.add_argument("--duration", type=int, choices=range(4, 16), default=seconds)
         command.add_argument("--ratio", choices=RATIOS, default=ratio)
