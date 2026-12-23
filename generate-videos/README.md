@@ -25,25 +25,29 @@ export BEEBRIDGE_API_KEY
 
 > 用 $generate-videos 生成一段 5 秒横屏有声视频。雨刚停，镜头贴近路面的积水。一辆黄色电车从左边转进街角，车灯倒影掠过水面，响两声车铃。把 MP4 保存到当前项目。
 
+只给创意或剧本时，Codex 会先生成分镜图再做视频。比如三段都在同一间客厅拍同一对人物，后两段会用第一张图里的脸、衣服和房间布局来画各自的镜头。分镜图保存在本片工作目录的 `storyboards/` 下。只想先看图，可以说「只生成分镜图」。[素材准备流程](SKILL.md#先准备画面素材)
+
 如果想先看这段视频怎么拍，可以把最后一句换成「只给我提示词」。Codex 会按实际秒数写明每一拍的动作、机位和声音。[提示词模板](SKILL.md#编写视频提示词)
 
-图生视频时，把照片附到对话里，并说明照片的用途。例如「用这张照片作首帧，让车门缓缓关上，保留街道环境声」。如果只想借用照片中的人物或产品外观，可以说「把这张图作为参考图」。
+有素材时，把照片、分镜图或视频附到对话里，并说明用途。例如「用这张照片作首帧，让车门缓缓关上」或「取视频里人物转身前的正脸作角色参考」。
 
 ## 在终端生成
 
-需要 Python 3.9 或更高版本。进入本 README 所在的 `generate-videos/` 目录，先用 `--dry-run` 离线检查参数。这一步无需 API Key，也不产生费用。命令读取一份可直接使用的[5 秒电车提示词](references/tram-5s.txt)。
+需要 Python 3.9 或更高版本。进入本 README 所在的 `generate-videos/` 目录，把下面的 `reference` 指向已经生成或自备的电车参考图。用 `--dry-run` 可离线检查图片是否随提示词传入，无需 API Key。[5 秒电车提示词](references/tram-5s.txt)
 
 ```sh
 h3="$PWD/scripts/h3.py"
 run="$HOME/beebridge-videos/tram"
-prompt="$(cat references/tram-5s.txt)"
-python3 "$h3" generate "$run" --prompt "$prompt" --dry-run
+reference="$run/storyboards/tram-corner.png"
+prompt="$(cat references/tram-5s.txt)
+图一用于电车外形和弯轨布局，入画时机按时间轴。"
+python3 "$h3" generate "$run" --reference-image "$reference" --prompt "$prompt" --dry-run
 ```
 
 确认参数后，在同一终端运行下面的命令。脚本会提交任务、等待生成，然后把成片保存到 `$run/clips/01-v1.mp4`。实际生成按 Key 所选分组计费。
 
 ```sh
-python3 "$h3" generate "$run" --prompt "$prompt"
+python3 "$h3" generate "$run" --reference-image "$reference" --prompt "$prompt"
 ```
 
 要从照片起镜，把下面的图片路径换成自己的文件，并为新短片选一个工作目录。首尾帧模式的画幅跟随输入图。
@@ -63,7 +67,7 @@ python3 "$h3" generate "$HOME/beebridge-videos/tram-photo" \
 硬性约束：车体不变形，车轮贴轨，不添加文字、字幕或界面。'
 ```
 
-用 `--duration` 指定 4–15 整数秒，`--resolution` 可选 `768P` 或 `2K`，`--silent` 生成静音片。纯文字生成竖屏可加 `--ratio 9:16`。
+用 `--duration` 指定 4–15 整数秒，`--resolution` 可选 `768P` 或 `2K`，`--silent` 生成静音片。要直接纯文字生成，可只传提示词原文和目标画幅，如 `--ratio 9:16`。
 
 ## 续查与拼片
 
@@ -73,6 +77,6 @@ python3 "$h3" generate "$HOME/beebridge-videos/tram-photo" \
 python3 "$h3" collect "$run" --wait 60
 ```
 
-多个镜头可以先写分镜，再按镜号生成、下载或重做。需要拼接时，安装 FFmpeg 和 ffprobe 后用 `join` 按清单顺序输出整片。[可导入的分镜示例](references/short-drama.md) · [分镜生成和剪辑命令](SKILL.md#按分镜生成和剪辑)
+多段共用角色和场景时，把各段的起始图按镜号存为 `storyboards/01.png`、`storyboards/02.png` 等，用 `prepare --use-storyboards` 绑定到清单，再按镜号生成、下载或重做。需要拼接时，安装 FFmpeg 和 ffprobe 后用 `join` 按清单顺序输出整片。[可导入的分镜示例](references/short-drama.md) · [分镜生成和剪辑命令](SKILL.md#按分镜生成和剪辑)
 
 同一动作跨镜时，可在下一镜的 `shots.json` 条目填 `"continue_from": "04"`。`submit --dry-run` 会标出正在等待的原片，04 下载完成后再运行即可用它的实际末帧起拍。`join --check-audio` 会列出各切点两侧的音量，便于找到需要回听的位置。
