@@ -30,7 +30,8 @@ IMAGE_TYPES = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp",
                ".heic": "heic", ".heif": "heif"}
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 FIELDS = {"id", "title", "prompt", "take", "duration", "ratio", "resolution",
-          "generate_audio", "first_frame", "last_frame", "reference_images", "continue_from"}
+          "generate_audio", "first_frame", "last_frame", "reference_images", "continue_from",
+          "audio_shift_ms"}
 
 
 def require(condition, message):
@@ -183,6 +184,27 @@ def last_frame_url(clip):
         return image_url(frame.name, frame.parent)
 
 
+def check_timeline(shot, duration):
+    # Only check the skill's structured timeline. Keep free-form prompts and dialogue intact.
+    section = re.search(r"^时间轴[：:][ \t]*\n(.*?)(?=^(?:摄影机|声音|风格|硬性约束)[：:]|\Z)",
+                        shot["prompt"], re.M | re.S)
+    if not section:
+        return
+    stamp = r"(\d{1,2}):([0-5]\d(?:\.\d+)?)"
+    beats = re.findall(rf"^[ \t]*{stamp}[ \t]*[-–—][ \t]*{stamp}", section[1], re.M)
+    end = 0.0
+    for minute, second, end_minute, end_second in beats:
+        start = int(minute) * 60 + float(second)
+        next_end = int(end_minute) * 60 + float(end_second)
+        if start != end or next_end <= start:
+            print(f"{clip_name(shot)}  请核对时间轴，{end:g}s 后的时段为 {start:g}–{next_end:g}s",
+                  file=sys.stderr)
+            return
+        end = next_end
+    if beats and end != duration:
+        print(f"{clip_name(shot)}  时间轴结束于 {end:g}s，申请时长为 {duration}s，请核对", file=sys.stderr)
+
+
 def request_body(shot, run, *, inherited_frame=None, awaiting_frame=False):
     text = shot.get("prompt")
     require(isinstance(text, str) and text.strip(), "缺少提示词")
@@ -190,6 +212,7 @@ def request_body(shot, run, *, inherited_frame=None, awaiting_frame=False):
     duration, ratio = shot.get("duration", 15), shot.get("ratio", "9:16")
     size, sound = shot.get("resolution", "768P"), shot.get("generate_audio", True)
     require(type(duration) is int and 4 <= duration <= 15, "时长须为 4–15 的整数秒")
+    check_timeline(shot, duration)
     require(size in SIZES, "本 skill 提供 768P 和 2K 两档分辨率")
     require(ratio in RATIOS and type(sound) is bool, "请检查画幅和声音选项")
     refs = shot.get("reference_images", [])
@@ -325,7 +348,8 @@ def probe_clip(path):
     require(video, f"{path.name} 缺少视频轨")
     duration = float(video.get("duration") or info["format"]["duration"])
     require(duration > 0, f"{path.name} 视频时长无效")
-    return video, duration, any(s["codec_type"] == "audio" for s in info["streams"])
+    audio = next((s for s in info["streams"] if s["codec_type"] == "audio"), None)
+    return video, duration, audio
 
 
 def check_mp4(path):
@@ -442,21 +466,45 @@ def collect(db, run, shots, wait, recovered_id):
     return 1 if failed else (2 if shots else 0)
 
 
-def edge_level(path, stream, *, end):
-    _, duration, has_audio = stream
-    if not has_audio:
+def audio_filter(shot, stream, *, report=False):
+    video, duration, audio = stream
+    shift = shot.get("audio_shift_ms", 0)
+    name = clip_name(shot)
+    require(type(shift) is int, f"{name} 的 audio_shift_ms 须为整数毫秒")
+    if audio is None:
+        require(not shift, f"{name} 无音轨，无法调整声音")
+        if report:
+            print(f"{name}  无音轨")
+        return None
+
+    # Rebase both tracks to the first video frame, retaining the original delay.
+    known = "start_time" in video and "start_time" in audio
+    delay = float(audio["start_time"]) - float(video["start_time"]) if known else 0.0
+    if report:
+        original = f"{delay * 1000:+.1f} ms" if known else "未知，按 0 ms 处理"
+        print(f"{name}  音轨起点相对首帧 {original}，手动调整 {shift:+d} ms")
+    require(abs(shift) < duration * 1000, f"{name} 的音轨调整量须小于片长")
+    offset = delay + shift / 1000
+    require(offset < duration and offset + float(audio.get("duration", duration)) > 0,
+            f"{name} 调整后音轨与画面无重叠")
+    return (f"asetpts=PTS-STARTPTS+({offset:.9f})/TB,"
+            "aresample=48000:first_pts=0,aformat=channel_layouts=stereo")
+
+
+def edge_level(path, duration, audio, *, end):
+    if audio is None:
         return None
     window = min(0.35, duration)
     start = duration - window if end else 0
-    pcm = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.9f}",
-                                   "-i", str(path), "-t", f"{window:.9f}", "-map", "0:a:0",
+    pcm = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0",
+                                   "-af", f"{audio},atrim=start={start:.9f}:duration={window:.9f}",
                                    "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
     energy = sum(sample * sample for (sample,) in struct.iter_unpack("<f", pcm))
     # join pads an audio track shorter than the video with silence.
     return 10 * math.log10(energy / max(1, round(16000 * window))) if energy else -math.inf
 
 
-def report_audio_cuts(paths, streams):
+def report_audio_cuts(paths, streams, audio_filters):
     def level_text(level):
         if level is None:
             return "无音轨"
@@ -465,8 +513,8 @@ def report_audio_cuts(paths, streams):
     elapsed = 0.0
     for i in range(1, len(paths)):
         elapsed += streams[i - 1][1]
-        before = edge_level(paths[i - 1], streams[i - 1], end=True)
-        after = edge_level(paths[i], streams[i], end=False)
+        before = edge_level(paths[i - 1], streams[i - 1][1], audio_filters[i - 1], end=True)
+        after = edge_level(paths[i], streams[i][1], audio_filters[i], end=False)
         delta = ""
         if all(level is not None and math.isfinite(level) for level in (before, after)):
             delta = f"，变化 {after - before:+.1f} dB"
@@ -483,21 +531,22 @@ def join(run, shots, output, *, check_audio=False):
         require(path.is_file(), f"缺少原片 {path.name}")
     require(shutil.which("ffmpeg") and shutil.which("ffprobe"), "拼片需要 FFmpeg 和 ffprobe")
     streams = [probe_clip(path) for path in paths]
+    audio_filters = [audio_filter(shot, stream, report=check_audio) for shot, stream in zip(shots, streams)]
     if check_audio:
-        report_audio_cuts(paths, streams)
+        report_audio_cuts(paths, streams, audio_filters)
     width, height = (streams[0][0][k] // 2 * 2 for k in ("width", "height"))
-    sound = any(has_audio for _, _, has_audio in streams)
+    sound = any(audio_filters)
     filters, labels = [], []
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
-    for i, (path, (_, duration, has_audio)) in enumerate(zip(paths, streams)):
+    for i, (path, (_, duration, _)) in enumerate(zip(paths, streams)):
         cmd.extend(["-i", str(path)])
         filters.append(f"[{i}:v:0]setpts=PTS-STARTPTS,scale={width}:{height}:"
                        f"force_original_aspect_ratio=decrease:force_divisible_by=2,"
                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p[v{i}]")
         labels.append(f"[v{i}]")
         if sound:
-            audio = (f"[{i}:a:0]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,apad"
-                     if has_audio else "anullsrc=r=48000:cl=stereo")
+            audio = (f"[{i}:a:0]{audio_filters[i]},apad"
+                     if audio_filters[i] else "anullsrc=r=48000:cl=stereo")
             filters.append(f"{audio},atrim=duration={duration:.6f}[a{i}]")
             labels.append(f"[a{i}]")
     filters.append("".join(labels) + f"concat=n={len(paths)}:v=1:a={int(sound)}[v]" + ("[a]" if sound else ""))
@@ -580,6 +629,8 @@ def generate(run, args):
         write_manifest(run, [shot])
     except FileExistsError:
         existing = json.loads((run / "shots.json").read_text(encoding="utf-8-sig"))
+        if isinstance(existing, list) and len(existing) == 1 and isinstance(existing[0], dict):
+            existing[0].pop("audio_shift_ms", None)
         require(existing == [shot], "目录已有不同的分镜。续查请用 collect，新短片请另选目录")
     with job_database(run) as db:
         submit(db, shot, body)
@@ -617,7 +668,7 @@ def main():
     poll.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="等待预算，默认查询一次")
     poll.add_argument("--task-id", help="将已核实的蜂桥任务 ID 关联到单个缺回执的镜头")
     merge.add_argument("--output", type=Path, help="默认 RUN/episode.mp4")
-    merge.add_argument("--check-audio", action="store_true", help="拼片时列出各切点前后 350 毫秒的音频电平")
+    merge.add_argument("--check-audio", action="store_true", help="列出音轨起点、手动调整量和切点前后 350 毫秒的电平")
     args = cli.parse_args()
     run = args.run.resolve()
     if args.command in ("generate", "collect"):
