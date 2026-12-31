@@ -23,6 +23,8 @@ description: 用蜂桥 AI（BeeBridge）MiniMax-H3 生成视频，写时间轴�
 
 ## 按当前阶段选读
 
+拍真人短剧、口播、舞蹈或写真人像时，从定妆到审片按[真人写实](references/photorealism.md)选择当前景别能看清的细节。写实 3D 按目标风格选用。动漫、插画和风格化角色沿用原画质感。
+
 1. **创作**。按[分镜和素材准备](references/storyboard.md)确定每段动作。短剧另看[剧本拆镜](references/short-drama.md)，按需查[人物表演](references/character-performance.md)、[镜头语言](references/shot-language.md)或[剪辑节奏](references/editing-rhythm.md)。用[提示词模板](references/prompts.md)写连续时间轴。一个生成段 4–15 整数秒，可包含多镜或多拍。
 2. **制图**。优先复用现有高清角色、场景和分镜原图。要成片且只有文字时，先用生图工具实际生成缺图，Codex 优先用内置生图。除非用户要求纯文字直出，否则无图且无法制图时请用户选择补图或纯文字。核对人物、服化道、空间和动作后再提交。
 3. **生成和交付**。按[H3 单镜、分镜、续查和拼片命令](references/video-generation.md)先 `--dry-run` 核对图像角色、时长、接帧和原声。按授权范围提交。下载后用[视频抽帧及音画核对](references/quality-check.md#视频抽帧)检查原片，按需拼片、处理字幕、复查，交付 MP4 路径及检查范围。
