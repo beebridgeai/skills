@@ -25,11 +25,19 @@ export BEEBRIDGE_API_KEY
 
 > 用 $generate-videos 生成一段 5 秒横屏有声视频。雨刚停，镜头贴近路面的积水。一辆黄色电车从左边转进街角，车灯倒影掠过水面，响两声车铃。把 MP4 保存到当前项目。
 
-只给创意或剧本时，Codex 会先生成分镜图再做视频。比如三段都在同一间客厅拍同一对人物，后两段会用第一张图里的脸、衣服和房间布局来画各自的镜头。分镜图保存在本片工作目录的 `storyboards/` 下。只想先看图，可以说「只生成分镜图」。[素材准备流程](SKILL.md#先准备画面素材)
+只给创意或剧本时，Codex 会先生成分镜图再做视频。比如三段都在同一间客厅拍同一对人物，后两段会用第一张图里的脸、衣服和房间布局来画各自的镜头。分镜图保存在本片工作目录的 `storyboards/` 下。只想先看图，可以说「只生成分镜图」。[素材准备流程](references/storyboard.md#先准备画面素材)
 
-如果想先看这段视频怎么拍，可以把最后一句换成「只给我提示词」。Codex 会按实际秒数写明每一拍的动作、机位和声音。[提示词模板](SKILL.md#编写视频提示词)
+如果想先看这段视频怎么拍，可以把最后一句换成「只给我提示词」。Codex 会按实际秒数写明每一拍的动作、机位和声音。[提示词模板](references/prompts.md)
 
 有素材时，把照片、分镜图或视频附到对话里，并说明用途。例如「用这张照片作首帧，让车门缓缓关上」或「取视频里人物转身前的正脸作角色参考」。
+
+## 多轮制作和恢复
+
+每片固定一个目录。生成用原图，审阅用压缩预览和带镜号的拼图。优先给出本地素材路径，避免在对话里反复粘贴高清图。预览需要 Pillow 9.1+，视频抽帧另需 FFmpeg 和 ffprobe。已有预览、检查结论和任务状态都在项目内，移动项目时带上 `PROGRESS.md`、`jobs.sqlite3`、`shots.json` 以及素材和输出。
+
+> 用 $generate-videos 继续项目「项目目录」。先读进度，保留确认范围，续查已有任务，回执不明先核实，只处理尚未完成的部分。
+
+在新会话中把「项目目录」换成实际路径即可。旧版项目也可以从原目录恢复。未记录的用户决定需要核实。[记录与恢复](references/resume.md) · [审阅、去重和图片预算](references/quality-check.md)
 
 ## 先看短剧怎么拍
 
@@ -91,12 +99,12 @@ python3 "$h3" generate "$HOME/beebridge-videos/tram-photo" \
 python3 "$h3" collect "$run" --wait 60
 ```
 
-若原片中两处声音都晚 160 毫秒，可在 `shots.json` 对应镜头中加 `"audio_shift_ms": -160`，再用下面的命令预览第 01 镜。正值让声音延后，负值让声音提前。校时使用本地 FFmpeg 和 ffprobe，保留原片。整条声音都会移动，回听时留意首尾是否截字。[校时步骤](SKILL.md#核对声音口型和动作)
+若原片中两处声音都晚 160 毫秒，可在 `shots.json` 对应镜头中加 `"audio_shift_ms": -160`，再用下面的命令预览第 01 镜。正值让声音延后，负值让声音提前。校时使用本地 FFmpeg 和 ffprobe，保留原片。整条声音都会移动，回听时留意首尾是否截字。[校时步骤](references/quality-check.md#核对声音口型和动作)
 
 ```sh
 python3 "$h3" join "$run" --shots 01 --check-audio --output "$run/校时预览.mp4"
 ```
 
-多段共用角色和场景时，把各段的起始图按镜号存为 `storyboards/01.png`、`storyboards/02.png` 等，用 `prepare --use-storyboards` 绑定到清单，再按镜号生成、下载或重做。需要拼接时，安装 FFmpeg 和 ffprobe 后用 `join` 按清单顺序输出整片。[可导入的分镜示例](references/short-drama.md) · [分镜生成和剪辑命令](SKILL.md#按分镜生成和剪辑)
+多段共用角色和场景时，把各段的起始图按镜号存为 `storyboards/01.png`、`storyboards/02.png` 等，用 `prepare --use-storyboards` 绑定到清单，再按镜号生成、下载或重做。需要拼接时，安装 FFmpeg 和 ffprobe 后用 `join` 按清单顺序输出整片。[可导入的分镜示例](references/short-drama.md) · [分镜生成和剪辑命令](references/video-generation.md#按分镜生成和剪辑)
 
 同一动作跨镜时，可在下一镜的 `shots.json` 条目填 `"continue_from": "04"`。`submit --dry-run` 会标出正在等待的原片，04 下载完成后再运行即可用它的实际末帧起拍。`join --check-audio` 会列出音轨起点、手动调整量和各切点两侧的音量。口型和动作是否对上，仍需回看视频。
