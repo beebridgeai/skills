@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """使用蜂桥 AI 的 MiniMax-H3 生成视频、续查任务、下载原片或拼接分镜。"""
-import argparse
 import base64
-from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
@@ -22,6 +20,9 @@ from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 import uuid
 
+from project import (Parser, checkpoint, emit, failure, get, job_database, output_file,
+                     relative, safe_message, snapshot, task_state)
+
 API = "https://api.beeaicloud.com"
 MODEL = "MiniMax-H3"
 RATIOS = ("9:16", "16:9", "1:1", "4:3", "3:4", "21:9", "adaptive")
@@ -37,22 +38,6 @@ FIELDS = {"id", "title", "prompt", "take", "duration", "ratio", "resolution",
 def require(condition, message):
     if not condition:
         raise ValueError(message)
-
-
-@contextmanager
-def output_file(path, *, exclusive=False):
-    """Publish a complete file in one step, even with competing readers."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False) as f:
-        temp = Path(f.name)
-    try:
-        yield temp
-        if exclusive:
-            os.link(temp, path)
-        else:
-            os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def read_prompts(source):
@@ -111,7 +96,8 @@ def prepare(args):
             shot["first_frame"] = frame.relative_to(args.run).as_posix()
         shots[number] = shot
     write_manifest(args.run, list(shots.values()))
-    print(f"{len(shots)} 个镜头  {args.run / 'shots.json'}")
+    checkpoint(args.run, done=f"已导入 {len(shots)} 个分镜 · shots.json")
+    emit(shots=len(shots), manifest=str(args.run / "shots.json"))
 
 
 def selected_shots(run, selector):
@@ -164,6 +150,8 @@ def image_url(value, run):
         require(https_url(value), "远程图片需要 HTTPS URL")
         return value
     path = run / Path(value).expanduser()
+    require(not any((run / "_work" / folder).resolve() in path.resolve().parents
+                    for folder in ("previews", "qa")), "请使用高清原图，不能将审阅图传给 H3")
     kind = IMAGE_TYPES.get(path.suffix.lower())
     require(kind and path.is_file(), f"请检查本地图片及扩展名 {path.name}")
     require(0 < path.stat().st_size <= 30 * 1024**2, f"图片为空或超过 30 MiB {path.name}")
@@ -178,7 +166,7 @@ def last_frame_url(clip):
         # Seek near the end when possible; an unusually long audio tail can contain no video frames.
         for seek in (["-sseof", "-1"], []):
             subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", *seek, "-i", str(clip),
-                            "-map", "0:v:0", "-vsync", "0", "-update", "1", str(frame)], check=True)
+                            "-map", "0:v:0", "-vsync", "0", "-update", "1", str(frame)], check=True, stderr=subprocess.PIPE)
             if frame.is_file() and frame.stat().st_size:
                 break
         return image_url(frame.name, frame.parent)
@@ -273,25 +261,23 @@ def api(path, body=None):
         data = json.load(response)
     require(isinstance(data, dict), "蜂桥返回了非对象响应")
     if data.get("error"):
-        raise ValueError(safe_message(f"{data['error']} {data.get('request_id', '')}".strip()))
+        error = data["error"]
+        if isinstance(error, dict):
+            error = error.get("message") or error.get("code") or "API error"
+        raise ValueError(safe_message(f"{error} {data.get('request_id', '')}".strip()))
     return data
 
 
-def safe_message(message):
-    text = str(message)
-    key = os.environ.get("BEEBRIDGE_API_KEY")
-    if key:
-        text = text.replace(key, "[key]")
-    return re.sub(r"https?://\S+|data:\S+|Bearer\s+\S+|sk-[\w-]+", "[redacted]", text, flags=re.I)[:400]
-
-
 def explain(exc):
+    if isinstance(exc, subprocess.CalledProcessError):
+        detail = (exc.stderr or b"").decode("utf-8", "replace")
+        return safe_message(f"{exc.cmd[0]} exit={exc.returncode} {detail}")
     if isinstance(exc, HTTPError):
         try:
             data = json.loads(exc.read(8192))
             detail = data.get("error", {}).get("message", "") if isinstance(data, dict) else ""
             trace = data.get("request_id", "") if isinstance(data, dict) else ""
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, OSError, http.client.HTTPException):
             detail = trace = ""
         finally:
             exc.close()
@@ -307,23 +293,29 @@ def record_task(db, clip, nonce, task_id):
     require(changed == 1, f"{clip} 的提交记录已变化，请核对任务 ID")
 
 
-def submit(db, shot, body):
+def submit(db, run, shot, body):
     name = clip_name(shot)
     fingerprint = hashlib.sha256(body).hexdigest()
-    api_key()
     # Claim this take locally before a billable POST, including across processes.
     with db:
+        db.execute("BEGIN IMMEDIATE")
         fresh = db.execute("INSERT OR IGNORE INTO jobs (clip, fingerprint, nonce) VALUES (?, ?, ?)",
                            (name, fingerprint, uuid.uuid4().hex)).rowcount == 1
+        if fresh:
+            require(not get(db, "waiting"), "尚有待确认事项，请先查看 PROGRESS.md")
+            require(not (run / "clips" / (name + ".mp4")).exists(),
+                    f"{name} 已有原片但缺少记录，请核实原任务，禁止重提")
+            api_key()
     row = db.execute(
         "SELECT fingerprint, nonce, task_id FROM jobs WHERE clip=?", (name,)).fetchone()
     require(row, f"{name} 的提交记录已变化，请核实原任务")
     saved, nonce, task_id = row
-    require(saved == fingerprint, f"{name} 请求已变化，请为新版本设置新的 take")
+    require(saved == fingerprint, f"{name} 请求已变化，请先核实原任务。仅在获准重做后更改 take")
     if task_id:
-        print(f"{name}  已提交  {task_id}", flush=True)
+        emit(clip=name, task_id=task_id, status="existing", next="collect")
         return
     require(fresh, f"{name} 正在提交或缺少回执，核对蜂桥任务记录后用 collect --task-id 续接")
+    snapshot(db, run)
     try:
         result = api("/v2/video_generation", body)
     except HTTPError as exc:
@@ -337,12 +329,13 @@ def submit(db, shot, body):
     task_id = result.get("task_id")
     require(isinstance(task_id, str) and ID.fullmatch(task_id), f"{name} 创建回执缺少有效 task_id，请核实原任务")
     record_task(db, name, nonce, task_id)
-    print(f"{name}  已提交  {task_id}", flush=True)
+    task_state(db, run, name, "submitted")
+    emit(clip=name, task_id=task_id, status="submitted")
 
 
 def probe_clip(path):
     raw = subprocess.check_output(["ffprobe", "-v", "error", "-show_streams",
-                                   "-show_format", "-of", "json", str(path)])
+                                   "-show_format", "-of", "json", str(path)], stderr=subprocess.PIPE)
     info = json.loads(raw)
     video = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
     require(video, f"{path.name} 缺少视频轨")
@@ -406,13 +399,15 @@ def collect_one(db, run, shot, recovered_id=None):
         except (ValueError, subprocess.SubprocessError):
             print(f"{name} 原片校验失败，重新下载同一任务", file=sys.stderr, flush=True)
         else:
-            print(f"{name}  {task_id}  {path}", flush=True)
+            task_state(db, run, name, "downloaded")
+            emit(clip=name, task_id=task_id, status="downloaded", file=str(path))
             return True
     result = api("/v2/query/video_generation/" + task_id)
     task = result.get("task", result)
     require(isinstance(task, dict) and task.get("id") == task_id, f"{name} 查询回执镜头 ID 不符")
     status = task.get("status")
-    print(f"{name}  {task_id}  {status}", flush=True)
+    require(isinstance(status, str) and re.fullmatch(r"[A-Za-z_-]{1,40}", status),
+            f"{name} 返回的任务状态无效")
     if not recorded_id:
         # Before the first upstream poll, only the gateway knows the model.
         model = task.get("model")
@@ -423,11 +418,17 @@ def collect_one(db, run, shot, recovered_id=None):
         require(model == MODEL and task.get("task_type", "generation") == "generation",
                 f"{name} 仅能关联核实过的 MiniMax-H3 生成任务")
         record_task(db, name, nonce, task_id)
+    detail = task.get("error") or ""
+    if isinstance(detail, dict):
+        detail = detail.get("message") or detail.get("code") or ""
+    if task_state(db, run, name, status, detail):
+        emit(clip=name, task_id=task_id, status=status)
     if status in ("queued", "running"):
         return False
-    require(status == "succeeded", f"{task_id} {status} {safe_message(task.get('error', ''))}")
+    require(status == "succeeded", f"{task_id} {status} {safe_message(detail)}")
     download(task_id, path)
-    print(path, flush=True)
+    task_state(db, run, name, "downloaded")
+    emit(clip=name, task_id=task_id, status="downloaded", file=str(path))
     return True
 
 
@@ -437,6 +438,7 @@ ERRORS = (OSError, ValueError, sqlite3.Error, http.client.HTTPException, subproc
 def collect(db, run, shots, wait, recovered_id):
     deadline = time.monotonic() + wait
     failed = False
+    reported = set()
     while shots:
         remaining = []
         interval = 15
@@ -445,7 +447,11 @@ def collect(db, run, shots, wait, recovered_id):
                 if not collect_one(db, run, shot, recovered_id):
                     remaining.append(shot)
             except ERRORS as exc:
-                print(f"{clip_name(shot)}  {explain(exc)}", file=sys.stderr, flush=True)
+                message = f"{clip_name(shot)}  {explain(exc)}"
+                if message not in reported:
+                    reported.add(message)
+                    failure(run, message)
+                    print(message, file=sys.stderr, flush=True)
                 if isinstance(exc, HTTPError):
                     transient = exc.code in (408, 429, 500, 502, 503, 504)
                     retry_after = exc.headers.get("Retry-After", "")
@@ -462,7 +468,10 @@ def collect(db, run, shots, wait, recovered_id):
             break
         time.sleep(interval)
     if shots:
-        print("可用 collect 在原工作目录继续查询", file=sys.stderr)
+        rows = db.execute("SELECT j.clip, j.task_id, s.status FROM jobs j "
+                          "LEFT JOIN job_state s USING(clip)").fetchall()
+        pending = {clip_name(s) for s in shots}
+        emit(remaining=len(shots), tasks=[r for r in rows if r[0] in pending][:6], next="collect")
     return 1 if failed else (2 if shots else 0)
 
 
@@ -498,7 +507,7 @@ def edge_level(path, duration, audio, *, end):
     start = duration - window if end else 0
     pcm = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0",
                                    "-af", f"{audio},atrim=start={start:.9f}:duration={window:.9f}",
-                                   "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
+                                   "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"], stderr=subprocess.PIPE)
     energy = sum(sample * sample for (sample,) in struct.iter_unpack("<f", pcm))
     # join pads an audio track shorter than the video with silence.
     return 10 * math.log10(energy / max(1, round(16000 * window))) if energy else -math.inf
@@ -554,16 +563,9 @@ def join(run, shots, output, *, check_audio=False):
     if sound:
         cmd.extend(["-map", "[a]", "-c:a", "aac", "-b:a", "192k"])
     with output_file(output) as temp:
-        subprocess.run(cmd + ["-movflags", "+faststart", str(temp)], check=True)
-    print(output)
-
-
-@contextmanager
-def job_database(run):
-    with closing(sqlite3.connect(run / "jobs.sqlite3", timeout=30)) as db:
-        db.execute("CREATE TABLE IF NOT EXISTS jobs (clip TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,"
-                   "nonce TEXT NOT NULL, task_id TEXT)")
-        yield db
+        subprocess.run(cmd + ["-movflags", "+faststart", str(temp)], check=True, stderr=subprocess.PIPE)
+    checkpoint(run, done=f"已拼片 · {relative(run, output)}", output=relative(run, output))
+    emit(output=str(output), width=width, height=height, audio=sound)
 
 
 def preview(shot, body, note=""):
@@ -571,8 +573,8 @@ def preview(shot, body, note=""):
     roles = [item.get("role", "text") for item in payload["content"]]
     if note:
         roles.append(note)
-    print(clip_name(shot), f"{payload['duration']}s", payload["ratio"], payload["resolution"],
-          "有声" if payload["generate_audio"] else "静音", ", ".join(roles))
+    emit(clip=clip_name(shot), duration=payload["duration"], ratio=payload["ratio"],
+         resolution=payload["resolution"], generate_audio=payload["generate_audio"], roles=roles)
 
 
 def submit_shots(run, shots, dry_run):
@@ -604,23 +606,32 @@ def submit_shots(run, shots, dry_run):
         if ready:
             with job_database(run) as db:
                 for shot, payload in ready:
-                    submit(db, shot, payload.read_bytes())
+                    submit(db, run, shot, payload.read_bytes())
     return 2 if waiting and not dry_run else 0
 
 
-def cli_image(value):
-    # CLI paths are relative to the caller, manifest paths to the run directory.
-    return value if "://" in value else str(Path(value).expanduser().resolve())
+def normalize_images(shot, run, base):
+    # Older single-shot manifests used absolute paths even for project files.
+    def local(value):
+        return value if "://" in value else relative(run, base / Path(value).expanduser())
+
+    for role in ("first_frame", "last_frame"):
+        if role in shot:
+            shot[role] = local(shot[role])
+    if "reference_images" in shot:
+        shot["reference_images"] = [local(value) for value in shot["reference_images"]]
 
 
 def generate(run, args):
-    shot = make_shot("01", "单镜头", args.prompt, args)
+    prompt = args.prompt_file.read_text(encoding="utf-8-sig").rstrip("\n") if args.prompt_file else args.prompt
+    shot = make_shot("01", "单镜头", prompt, args)
     for role in ("first_frame", "last_frame"):
         value = getattr(args, role)
         if value is not None:
-            shot[role] = cli_image(value)
+            shot[role] = value
     if args.reference_image:
-        shot["reference_images"] = [cli_image(value) for value in args.reference_image]
+        shot["reference_images"] = args.reference_image
+    normalize_images(shot, run, Path.cwd())
     body = request_body(shot, run)
     if args.dry_run:
         preview(shot, body)
@@ -631,18 +642,21 @@ def generate(run, args):
         existing = json.loads((run / "shots.json").read_text(encoding="utf-8-sig"))
         if isinstance(existing, list) and len(existing) == 1 and isinstance(existing[0], dict):
             existing[0].pop("audio_shift_ms", None)
+            normalize_images(existing[0], run, run)
         require(existing == [shot], "目录已有不同的分镜。续查请用 collect，新短片请另选目录")
     with job_database(run) as db:
-        submit(db, shot, body)
+        submit(db, run, shot, body)
         return collect(db, run, [shot], args.wait, None)
 
 
 def main():
-    cli = argparse.ArgumentParser(description=__doc__)
+    cli = Parser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
     quick = commands.add_parser("generate", help="从一条提示词生成并下载一段视频")
     quick.add_argument("run", type=Path, help="这段视频的工作目录")
-    quick.add_argument("--prompt", required=True, help="单镜头提示词")
+    prompt = quick.add_mutually_exclusive_group(required=True)
+    prompt.add_argument("--prompt", help="单镜头提示词")
+    prompt.add_argument("--prompt-file", type=Path, help="从本地 UTF-8 文本读取单镜头提示词")
     quick.add_argument("--first-frame", help="首帧图，本地路径或 HTTPS URL")
     quick.add_argument("--last-frame", help="尾帧图，本地路径或 HTTPS URL")
     quick.add_argument("--reference-image", action="append", help="参考图，可重复传入")
@@ -670,7 +684,19 @@ def main():
     merge.add_argument("--output", type=Path, help="默认 RUN/episode.mp4")
     merge.add_argument("--check-audio", action="store_true", help="列出音轨起点、手动调整量和切点前后 350 毫秒的电平")
     args = cli.parse_args()
-    run = args.run.resolve()
+    args.run = args.run.resolve()
+    try:
+        return execute(args)
+    except (KeyboardInterrupt, *ERRORS) as exc:
+        message = "操作中断，请核对原任务后续做" if isinstance(exc, KeyboardInterrupt) else explain(exc)
+        if not getattr(args, "dry_run", False):
+            failure(args.run, message)
+        print(message, file=sys.stderr)
+        return 130 if isinstance(exc, KeyboardInterrupt) else 1
+
+
+def execute(args):
+    run = args.run
     if args.command in ("generate", "collect"):
         require(args.wait >= 0, "--wait 须为非负整数")
     if args.command == "generate":
@@ -692,9 +718,4 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except ERRORS as error:
-        sys.exit(explain(error))
-    except KeyboardInterrupt:
-        sys.exit(130)
+    sys.exit(main())
